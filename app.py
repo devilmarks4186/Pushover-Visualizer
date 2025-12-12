@@ -2,10 +2,11 @@ import streamlit as st
 import pandas as pd
 import plotly.graph_objects as go
 import numpy as np
+from io import BytesIO
 
 # --- CONFIGURACIÓN Y CONSTANTES ---
 
-st.set_page_config(layout="wide", page_title="Visor CSM Estático")
+st.set_page_config(layout="wide", page_title="Visor CSM - Multi-Estructura")
 st.markdown("""<style>.main { background-color: #0e1107; color: white; } h1 { color: #4F8BF9; }</style>""", unsafe_allow_html=True)
 
 G = 9.81 # m/s^2 (Aceleración de la gravedad)
@@ -14,64 +15,65 @@ SHEET_SPECTRUM = 'Response Spectrum'
 
 # --- 1. FUNCIÓN DE CARGA Y PROCESAMIENTO DE DATOS ---
 
-@st.cache_data(show_spinner="Cargando datos de Excel y realizando conversiones...")
-def load_and_process_data(uploaded_file):
+def process_file_data(uploaded_file):
     """
-    Carga datos de las hojas especificadas, limpia los nombres de las columnas, 
-    y realiza la conversión del espectro elástico de (T, Sa) a (Sd, Sa).
-    Funciona para cualquier número de pasos.
+    Carga, limpia y procesa los datos de un archivo Excel. 
+    Retorna un diccionario con los datos listos para graficar o levanta un error.
     """
     try:
-        xls = pd.ExcelFile(uploaded_file)
-        data = {}
-
-        # A. Cargar Curva de Capacidad y Datos del PP
-        if SHEET_CAPACITY in xls.sheet_names:
-            cap_df = xls.parse(SHEET_CAPACITY)
-            
-            # 1. FIX CRUCIAL: Limpiar nombres de columnas para evitar errores de espacios
-            cap_df.columns = cap_df.columns.str.strip()
-            
-            # 2. Extraer datos del Punto de Desempeño (desde la primera fila, que contiene los valores interpolados)
-            pp_row = cap_df.iloc[0]
-            data['pp_sd'] = pd.to_numeric(pp_row['PP_Sd'], errors='coerce')
-            data['pp_sa'] = pd.to_numeric(pp_row['PP_Sa'], errors='coerce')
-            data['T_secant'] = pd.to_numeric(pp_row['T_secant'], errors='coerce')
-
-            # 3. Extraer la Curva de Capacidad (Sd, Sa) - LEE TODAS LAS FILAS DE MANERA FLEXIBLE
-            required_cols = ['Sd', 'Sa']
-            capacity_curve = cap_df[required_cols].apply(pd.to_numeric, errors='coerce').dropna().reset_index(drop=True)
-            data['capacity'] = capacity_curve
-        else:
+        # Usamos BytesIO para leer el archivo subido en memoria
+        xls = pd.ExcelFile(BytesIO(uploaded_file.read()))
+        
+        # --- A. Cargar Curva de Capacidad y Datos del PP ---
+        if SHEET_CAPACITY not in xls.sheet_names:
             raise ValueError(f"Falta la hoja requerida: '{SHEET_CAPACITY}'")
+            
+        cap_df = xls.parse(SHEET_CAPACITY)
+        cap_df.columns = cap_df.columns.str.strip()
         
-        # B. Cargar Espectro Elástico y Convertir a (Sd, Sa)
-        if SHEET_SPECTRUM in xls.sheet_names:
-            spect_df = xls.parse(SHEET_SPECTRUM)
-            spect_df.columns = spect_df.columns.str.strip()
-            
-            spect_df = spect_df.rename(columns={'Period': 'T', 'Value': 'Sa'}).apply(pd.to_numeric, errors='coerce').dropna()
-            
-            # Conversión: Sd = Sa * (T^2 / (4*pi^2)) * G
-            spect_df['T_eff'] = spect_df['T'].apply(lambda t: t if t > 0 else 1e-6)
-            spect_df['Sd'] = spect_df['Sa'] * (spect_df['T_eff']**2 / (4 * np.pi**2)) * G
-            data['spectrum_sd_sa'] = spect_df[['Sd', 'Sa']]
-        else:
+        pp_row = cap_df.iloc[0]
+        pp_sd = pd.to_numeric(pp_row['PP_Sd'], errors='coerce')
+        pp_sa = pd.to_numeric(pp_row['PP_Sa'], errors='coerce')
+        T_secant = pd.to_numeric(pp_row['T_secant'], errors='coerce')
+
+        required_cols = ['Sd', 'Sa']
+        capacity_curve = cap_df[required_cols].apply(pd.to_numeric, errors='coerce').dropna().reset_index(drop=True)
+
+        # --- B. Cargar Espectro Elástico y Convertir a (Sd, Sa) ---
+        if SHEET_SPECTRUM not in xls.sheet_names:
             raise ValueError(f"Falta la hoja requerida: '{SHEET_SPECTRUM}'")
+            
+        spect_df = xls.parse(SHEET_SPECTRUM)
+        spect_df.columns = spect_df.columns.str.strip()
         
-        # C. Verificar que los datos clave existen
-        if data['pp_sd'] is None or data['T_secant'] is None or data['capacity'].empty or data['spectrum_sd_sa'].empty:
+        spect_df = spect_df.rename(columns={'Period': 'T', 'Value': 'Sa'}).apply(pd.to_numeric, errors='coerce').dropna()
+        
+        # Conversión: Sd = Sa * (T^2 / (4*pi^2)) * G
+        spect_df['T_eff'] = spect_df['T'].apply(lambda t: t if t > 0 else 1e-6)
+        spect_df['Sd'] = spect_df['Sa'] * (spect_df['T_eff']**2 / (4 * np.pi**2)) * G
+        spectrum_sd_sa = spect_df[['Sd', 'Sa']]
+        
+        # --- C. Verificación Final ---
+        if pp_sd is None or T_secant is None or capacity_curve.empty or spectrum_sd_sa.empty:
              raise ValueError("Datos clave (PP_Sd, T_secant, o curvas) faltantes o inválidos en el Excel.")
              
-        return data
+        # Retorna un diccionario con todos los datos procesados
+        return {
+            'pp_sd': pp_sd,
+            'pp_sa': pp_sa,
+            'T_secant': T_secant,
+            'capacity': capacity_curve,
+            'spectrum_sd_sa': spectrum_sd_sa
+        }
         
     except Exception as e:
-        st.error(f"Error al procesar el archivo. Revise el nombre de las hojas y las columnas. Detalle: {e}")
-        return None
+        # Re-lanza la excepción con un mensaje claro
+        raise Exception(f"Error al procesar el archivo '{uploaded_file.name}': {e}")
+
 
 # --- 2. FUNCIÓN DE VISUALIZACIÓN ESTÁTICA ---
 
-def plot_static_csm(data):
+def plot_static_csm(data, structure_name):
     
     df_cap = data['capacity']
     df_spec = data['spectrum_sd_sa']
@@ -88,17 +90,14 @@ def plot_static_csm(data):
 
     # 2. Curva de Capacidad - Verde (Línea + Marcadores de los Pasos)
     fig.add_trace(go.Scatter(x=df_cap['Sd'], y=df_cap['Sa'], mode='lines+markers', 
-                             name='Curva de Capacidad (Pasos)', 
+                             name=f'Curva de Capacidad ({structure_name})', 
                              line=dict(color='green', width=3),
-                             marker=dict(size=4, color='green'))) # Muestra todos los pasos discretos
+                             marker=dict(size=4, color='green')))
 
     # 3. Period Line (Línea Secante) - Cyan/Punteada
     
     if t_secant > 0 and pp_sd > 0:
-        # Extensión del gráfico
         max_sd_plot = max(df_cap['Sd'].max(), df_spec['Sd'].max()) * 1.1
-        
-        # Pendiente de la línea radial
         R_secant = (t_secant**2) / (4 * np.pi**2)
         sa_final = max_sd_plot / (R_secant * G)
         
@@ -122,7 +121,7 @@ def plot_static_csm(data):
     max_sa_plot = df_spec['Sa'].max() * 1.1
     
     fig.update_layout(
-        title="Gráfico Estático del Espectro de Capacidad (CSM)",
+        title=f"Espectro de Capacidad - Estructura: {structure_name}",
         xaxis_title="Desplazamiento Espectral $S_d$ (m)", 
         yaxis_title="Aceleración Espectral $S_a$ (g)", 
         template="plotly_dark", 
@@ -135,32 +134,78 @@ def plot_static_csm(data):
 # --- 3. LÓGICA PRINCIPAL (MAIN) ---
 
 def main():
-    st.title("Visualización Estática del Espectro de Capacidad")
-    st.sidebar.subheader("Carga de Archivo")
-    st.sidebar.markdown("""
-    **Estructura Requerida del Excel:**
-    1. Hoja **`Curva Reporte`**: Columnas `Sd`, `Sa`, `PP_Sd`, `PP_Sa`, `T_secant`.
-    2. Hoja **`Response Spectrum`**: Columnas `Period`, `Value` (Sa).
+    st.title("Visor de Espectro de Capacidad (CSM)")
     
-    *El código procesa cualquier número de pasos y marca el PP interpolado.*
+    # Inicializar el estado de la sesión para almacenar estructuras
+    if 'structures' not in st.session_state:
+        st.session_state['structures'] = {}
+        
+    st.sidebar.header("Cargar Estructura")
+    st.sidebar.markdown("""
+    Sube el archivo Excel de tu análisis pushover (ETABS/SAP2000).
     """)
     
-    uploaded_file = st.sidebar.file_uploader("Sube tu archivo Excel", type=['xlsx'])
+    uploaded_file = st.sidebar.file_uploader("Subir Excel", type=['xlsx'], key="file_uploader")
     
+    # Manejar la carga de un nuevo archivo
     if uploaded_file is not None:
-        data = load_and_process_data(uploaded_file)
+        file_name = uploaded_file.name
         
-        if data is not None:
-            # Muestra el gráfico
-            st.plotly_chart(plot_static_csm(data), use_container_width=True)
+        # Usamos un hash del contenido para detectar si el archivo es realmente nuevo
+        file_content_hash = uploaded_file.read() 
+        uploaded_file.seek(0) # Resetear el puntero para que pueda ser leído por Pandas después
+
+        if file_name not in st.session_state['structures'] or st.session_state['structures'][file_name]['hash'] != hash(file_content_hash):
+            try:
+                # Procesar el archivo
+                data = process_file_data(uploaded_file)
+                
+                # Almacenar en el estado de la sesión
+                st.session_state['structures'][file_name] = {
+                    'data': data,
+                    'hash': hash(file_content_hash)
+                }
+                st.sidebar.success(f"Estructura '{file_name}' cargada exitosamente.")
+            
+            except Exception as e:
+                st.sidebar.error(f"Error de procesamiento: {e}")
+
+    # --- Selector de Estructuras ---
+    
+    if st.session_state['structures']:
+        structure_keys = list(st.session_state['structures'].keys())
+        
+        st.sidebar.header("Bloques Cargados")
+        selected_key = st.sidebar.selectbox(
+            "Selecciona la estructura a visualizar:",
+            structure_keys
+        )
+
+        # Mostrar los datos y el gráfico de la estructura seleccionada
+        if selected_key:
+            selected_structure = st.session_state['structures'][selected_key]['data']
+            
+            # Gráfico principal
+            st.plotly_chart(plot_static_csm(selected_structure, selected_key), use_container_width=True)
             
 
-            st.subheader("Parámetros de Desempeño")
+            # Tabla de Parámetros
+            st.subheader(f"Parámetros de Desempeño: {selected_key}")
+            data_pp = selected_structure
             table_data = {
-                'Parámetro': ['$S_{d, PP}$', '$S_{a, PP}$', '$T_{secant}$'],
-                'Valor': [f"{data['pp_sd']:.5f} m", f"{data['pp_sa']:.5f} g", f"{data['T_secant']:.3f} s"]
+                'Parámetro': ['$S_{d, PP}$', '$S_{a, PP}$', '$T_{secant}$', 'Pasos en Curva'],
+                'Valor': [
+                    f"{data_pp['pp_sd']:.5f} m", 
+                    f"{data_pp['pp_sa']:.5f} g", 
+                    f"{data_pp['T_secant']:.3f} s",
+                    f"{len(data_pp['capacity'])}"
+                ]
             }
             st.table(pd.DataFrame(table_data))
-        
+            
+    else:
+        st.info("Sube un archivo Excel para comenzar. Los archivos se acumularán en el menú lateral.")
+
+
 if __name__ == "__main__":
     main()
