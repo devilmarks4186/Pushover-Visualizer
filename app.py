@@ -14,6 +14,7 @@ SHEET_CAPACITY = 'Curva Reporte'
 SHEET_SPECTRUM = 'Response Spectrum' 
 
 # --- 1. FUNCIÓN DE CARGA Y PROCESAMIENTO DE DATOS ---
+# (Esta función permanece igual ya que solo procesa un archivo a la vez)
 
 def process_file_data(uploaded_file):
     """
@@ -22,6 +23,8 @@ def process_file_data(uploaded_file):
     """
     try:
         # Usamos BytesIO para leer el archivo subido en memoria
+        # Aseguramos que el puntero esté al inicio si se leyó antes (importante para Streamlit)
+        uploaded_file.seek(0) 
         xls = pd.ExcelFile(BytesIO(uploaded_file.read()))
         
         # --- A. Cargar Curva de Capacidad y Datos del PP ---
@@ -32,9 +35,9 @@ def process_file_data(uploaded_file):
         cap_df.columns = cap_df.columns.str.strip()
         
         pp_row = cap_df.iloc[0]
-        pp_sd = pd.to_numeric(pp_row['PP_Sd'], errors='coerce')
-        pp_sa = pd.to_numeric(pp_row['PP_Sa'], errors='coerce')
-        T_secant = pd.to_numeric(pp_row['T_secant'], errors='coerce')
+        pp_sd = pd.to_numeric(pp_row.get('PP_Sd'), errors='coerce')
+        pp_sa = pd.to_numeric(pp_row.get('PP_Sa'), errors='coerce')
+        T_secant = pd.to_numeric(pp_row.get('T_secant'), errors='coerce')
 
         required_cols = ['Sd', 'Sa']
         capacity_curve = cap_df[required_cols].apply(pd.to_numeric, errors='coerce').dropna().reset_index(drop=True)
@@ -57,7 +60,6 @@ def process_file_data(uploaded_file):
         if pp_sd is None or T_secant is None or capacity_curve.empty or spectrum_sd_sa.empty:
              raise ValueError("Datos clave (PP_Sd, T_secant, o curvas) faltantes o inválidos en el Excel.")
              
-        # Retorna un diccionario con todos los datos procesados
         return {
             'pp_sd': pp_sd,
             'pp_sa': pp_sa,
@@ -68,13 +70,13 @@ def process_file_data(uploaded_file):
         
     except Exception as e:
         # Re-lanza la excepción con un mensaje claro
-        raise Exception(f"Error al procesar el archivo '{uploaded_file.name}': {e}")
+        raise Exception(f"Error: {e}")
 
 
 # --- 2. FUNCIÓN DE VISUALIZACIÓN ESTÁTICA ---
 
 def plot_static_csm(data, structure_name):
-    
+    # (Esta función es la misma que ya teníamos)
     df_cap = data['capacity']
     df_spec = data['spectrum_sd_sa']
     pp_sd = data['pp_sd']
@@ -140,45 +142,73 @@ def main():
     if 'structures' not in st.session_state:
         st.session_state['structures'] = {}
         
-    st.sidebar.header("Cargar Estructura")
+    st.sidebar.header("Cargar Estructuras")
     st.sidebar.markdown("""
-    Sube el archivo Excel de tu análisis pushover (ETABS/SAP2000).
+    Sube uno o varios archivos Excel de tu análisis pushover. Se acumularán automáticamente.
     """)
     
-    uploaded_file = st.sidebar.file_uploader("Subir Excel", type=['xlsx'], key="file_uploader")
-    
-    # Manejar la carga de un nuevo archivo
-    if uploaded_file is not None:
-        file_name = uploaded_file.name
-        
-        # Usamos un hash del contenido para detectar si el archivo es realmente nuevo
-        file_content_hash = uploaded_file.read() 
-        uploaded_file.seek(0) # Resetear el puntero para que pueda ser leído por Pandas después
+    # *** CAMBIO CLAVE AQUÍ: accept_multiple_files=True ***
+    uploaded_files = st.sidebar.file_uploader(
+        "Subir Archivos Excel", 
+        type=['xlsx'], 
+        accept_multiple_files=True, 
+        key="file_uploader"
+    )
 
-        if file_name not in st.session_state['structures'] or st.session_state['structures'][file_name]['hash'] != hash(file_content_hash):
-            try:
-                # Procesar el archivo
-                data = process_file_data(uploaded_file)
-                
-                # Almacenar en el estado de la sesión
-                st.session_state['structures'][file_name] = {
-                    'data': data,
-                    'hash': hash(file_content_hash)
-                }
-                st.sidebar.success(f"Estructura '{file_name}' cargada exitosamente.")
+    # Manejar la carga de múltiples archivos
+    if uploaded_files:
+        
+        # Usamos un contenedor para mostrar los mensajes de carga de forma organizada
+        with st.sidebar.status("Procesando archivos...", expanded=True) as status:
             
-            except Exception as e:
-                st.sidebar.error(f"Error de procesamiento: {e}")
+            # 1. Iterar sobre la lista de archivos subidos
+            for uploaded_file in uploaded_files:
+                file_name = uploaded_file.name
+                
+                # Para evitar recargar archivos idénticos: 
+                # Leemos el contenido para obtener un hash único del archivo
+                file_content = uploaded_file.read() 
+                uploaded_file.seek(0) # Resetear el puntero para la lectura de Pandas
+                file_hash = hash(file_content)
+
+                # Verificar si ya está cargado y no ha cambiado
+                if file_name in st.session_state['structures'] and st.session_state['structures'][file_name]['hash'] == file_hash:
+                    st.sidebar.caption(f"✅ '{file_name}' ya estaba cargado (sin cambios).")
+                    continue
+
+                try:
+                    status.update(label=f"Procesando '{file_name}'...")
+                    # 2. Procesar el archivo
+                    data = process_file_data(uploaded_file)
+                    
+                    # 3. Almacenar en el estado de la sesión
+                    st.session_state['structures'][file_name] = {
+                        'data': data,
+                        'hash': file_hash
+                    }
+                    st.sidebar.caption(f"✨ Estructura '{file_name}' cargada exitosamente.")
+                
+                except Exception as e:
+                    st.sidebar.error(f"❌ Error con '{file_name}': {e}")
+            
+            status.update(label="Proceso de carga completado.", state="complete", expanded=False)
+
 
     # --- Selector de Estructuras ---
     
     if st.session_state['structures']:
-        structure_keys = list(st.session_state['structures'].keys())
+        structure_keys = sorted(list(st.session_state['structures'].keys()))
         
         st.sidebar.header("Bloques Cargados")
+        
+        # En el selectbox, el valor predeterminado debe ser una clave válida si existe
+        default_index = 0
+        
         selected_key = st.sidebar.selectbox(
             "Selecciona la estructura a visualizar:",
-            structure_keys
+            structure_keys,
+            index=default_index,
+            key="selector_estructura"
         )
 
         # Mostrar los datos y el gráfico de la estructura seleccionada
@@ -204,7 +234,7 @@ def main():
             st.table(pd.DataFrame(table_data))
             
     else:
-        st.info("Sube un archivo Excel para comenzar. Los archivos se acumularán en el menú lateral.")
+        st.info("Sube uno o varios archivos Excel para comenzar. Los archivos se acumularán en el menú lateral.")
 
 
 if __name__ == "__main__":
